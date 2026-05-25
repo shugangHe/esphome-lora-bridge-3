@@ -1,0 +1,69 @@
+esphome:
+  name: esp32c6-loragtw
+  friendly_name: esp32c6-loraGtw
+
+esp32:
+  board: esp32-c6-devkitc-1
+  framework:
+    type: esp-idf
+
+# Enable logging
+logger:
+
+# Enable Home Assistant API
+api:
+  encryption:
+    key: "HUUF65h6gZ3aKAvHWqIuc3//vh5v0KEPFTNechM7/8s="
+  custom_services: true  # 添加这一行，用于接收HA推送
+
+ota:
+  - platform: esphome
+    password: "14ab5eb82a0156f0aa84f0b6728ec401"
+
+wifi:
+  ssid: "gatek-publicxxx" #!secret wifi_ssid
+  password: "1q2w3e4r5t" #!secret wifi_password
+
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: "Esp32C6-Loragtw"
+    password: "1234567890"
+
+captive_portal:
+
+
+
+uart:
+  - id: lora_uart
+    tx_pin: GPIO17
+    rx_pin: GPIO16
+    baud_rate: 115200
+
+external_components:
+  - source: custom_components
+  #- source: 
+  #    type: local
+  #    path: external_components  # 指向新目录
+    components: [lora_bridge]
+
+lora_bridge:
+  id: my_lora_hub
+  uart_id: lora_uart
+  max_nodes: 20  # 最多允许的子设备数
+
+# 下面这些部分只需要写一行，Python 就会自动感知上面的 20 并生成对应的 20 组实体
+switch:
+  - platform: lora_bridge
+    bridge_id: my_lora_hub
+
+sensor:
+  - platform: lora_bridge
+    bridge_id: my_lora_hub
+
+binary_sensor:
+  - platform: lora_bridge
+    bridge_id: my_lora_hub
+
+text_sensor:
+  - platform: lora_bridge
+    bridge_id: my_lora_hub
