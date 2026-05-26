@@ -63,6 +63,8 @@ struct GtwStorage {
 class LoRaDevice {
  public:
   int index;
+  int slot_device{16};
+  uint32_t last_sync_slot_time{0};
   // 以下是该设备拥有的所有实体
   LoRaSwitch *valve_switch{nullptr};
   sensor::Sensor *battery_sensor{nullptr};
@@ -122,8 +124,9 @@ class LoRaBridge : public Component, public uart::UARTDevice, public api::Custom
   void process_klv_node(LoRaDevice* dev, int pktType, int combKey, const std::vector<uint8_t>& value);
   void process_klv_data(LoRaDevice* dev, const std::vector<uint8_t>& data);
   int hex_string_to_bytes(const std::string& hex, uint8_t *buffer, size_t max_len);
-  bool parse_uppkt_hex_data(const std::string &line, int &out_idx, std::vector<uint8_t> &out_binary_data);
+  bool parse_uppkt_hex_data(const std::string &line, int &out_idx, std::vector<uint8_t> &out_binary_data, int &out_rssi);
   bool parse_sync_data(const std::string &line, int &out_chn, int &out_devNum, std::string &out_devCrc, std::string &out_gtwId);
+  bool parse_slot_data(const std::string &line, int &out_idx, int &out_value);
   void parse_config_string(std::string config_str);
   
   // 判断网络状态及数据分发/缓存接口
@@ -131,6 +134,7 @@ class LoRaBridge : public Component, public uart::UARTDevice, public api::Custom
   void publish_or_cache(int index, AttributeId attr, float value, std::string s_value = "");
   void process_cache_queue();
   
+  void send_klv_slot_packet(int index);
   LoRaDevice* get_or_create_device(int index);
   // 实际发送 AT 指令的私有方法，方便重复调用
   void send_valve_command(int index, bool open);
@@ -150,7 +154,6 @@ class LoRaBridge : public Component, public uart::UARTDevice, public api::Custom
   bool at_cmd_waiting_ack_{false};
   uint32_t last_at_send_time_{0};
   uint32_t ack_timeout_timer_{0};
-  //const uint32_t ACK_TIMEOUT_MS = 2000; // 2000ms 间隔
  
  private:
   //存储flash时放抖动
@@ -163,6 +166,7 @@ class LoRaBridge : public Component, public uart::UARTDevice, public api::Custom
   int active_device_count_ = MAX_ITEM_NUM; // 默认 MAX_ITEM_NUM 个节点全部可见，后续从 Flash 加载
   bool last_link_state{false};
 
+  uint16_t calc_binary_crc(const void *data, size_t len, uint16_t crc);
   // 返回值是最大的已激活 index，calcedValue 存储计算出的 CRC 字符串
   int calc_dev_crc(std::string &calcedValue);
   void check_link_to_notify_lora();

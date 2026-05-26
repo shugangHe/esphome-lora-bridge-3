@@ -14,7 +14,7 @@ logger:
 api:
   encryption:
     key: "HUUF65h6gZ3aKAvHWqIuc3//vh5v0KEPFTNechM7/8s="
-  custom_services: true  # 添加这一行，用于接收HA推送
+  custom_services: true  
 
 ota:
   - platform: esphome
@@ -40,18 +40,15 @@ uart:
     baud_rate: 115200
 
 external_components:
-  - source: custom_components
-  #- source: 
-  #    type: local
-  #    path: external_components  # 指向新目录
+  - source: github://shugangHe/esphome-lora-bridge-3
     components: [lora_bridge]
 
 lora_bridge:
   id: my_lora_hub
   uart_id: lora_uart
-  max_nodes: 20  # 最多允许的子设备数
+  max_nodes: 20  # max lora device
 
-# 下面这些部分只需要写一行，Python 就会自动感知上面的 20 并生成对应的 20 组实体
+# sub-item in loraDevice
 switch:
   - platform: lora_bridge
     bridge_id: my_lora_hub

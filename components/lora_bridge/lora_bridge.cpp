@@ -36,38 +36,55 @@ void LoRaBridge::setup() {
 	this->register_service(&LoRaBridge::on_set_config, "set_config", {"config_str"});
 }
 
-int LoRaBridge::calc_dev_crc(std::string &calcedValue) {
-    std::string full_concat_str = "";
-    int max_active_idx = -1;
-
-    for (int i = 0; i < MAX_ITEM_NUM; i++) {
-        if (!storage_data_.devices[i].active) continue;
-
-        // 记录最大索引
-        max_active_idx = i;
-
-        // 拼装符合 AT+DEVITEM 格式的字符串
-        // 格式: idx,Type,DevId[,slot]
-        char item_buf[128];
-        if (storage_data_.devices[i].type == 'B') {
-            snprintf(item_buf, sizeof(item_buf), "%d,%c,%s,%s,%d", 
-                     i, storage_data_.devices[i].type, 
-                     storage_data_.devices[i].device_id,
-					 ESPHOME_DEV_SECRET,					 
-                     storage_data_.devices[i].slot_interval);
-        } else {
-            snprintf(item_buf, sizeof(item_buf), "%d,%c,%s,%s", 
-                     i, storage_data_.devices[i].type, 
-                     storage_data_.devices[i].device_id,
-					 ESPHOME_DEV_SECRET);
+// 引入 405 侧的 CRC16 算法 (标准的 Modbus-RTU 0xA001)
+uint16_t LoRaBridge::calc_binary_crc(const void *data, size_t len, uint16_t crc) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= p[i];
+        for (int j = 0; j < 8; j++) {
+            if (crc & 1) crc = (crc >> 1) ^ 0xA001;
+            else crc >>= 1;
         }
-        
-        full_concat_str += std::string(item_buf);
     }
+    return crc;
+}
 
-    // 计算 CRC
-    uint16_t crc = calc_crc(full_concat_str);
+
+// 对应 405 侧的逻辑：计算设备配置的 CRC
+int LoRaBridge::calc_dev_crc(std::string &calcedValue) {
+    uint16_t crc = 0xFFFF;
+    int max_active_idx = -1;
     
+	char item_buf[128]; //128足够
+    for (int i = 0; i < MAX_ITEM_NUM; i++) {
+        if (storage_data_.devices[i].active) {
+			
+			// 记录最大索引
+			max_active_idx = i;
+
+            // 注意：这里必须和 405 端结构体字段顺序、长度完全一致
+            const DeviceStorage &dev = storage_data_.devices[i];
+			
+			// 拼装符合 AT+DEVITEM 格式的字符串
+			// 格式: idx,Type,DevId[,slot]
+			if (storage_data_.devices[i].type == 'B') {
+				snprintf(item_buf, sizeof(item_buf), "%d,%c,%s,%s,%d", 
+						 i, storage_data_.devices[i].type, 
+						 storage_data_.devices[i].device_id,
+						 ESPHOME_DEV_SECRET,					 
+						 storage_data_.devices[i].slot_interval);
+			} else {
+				snprintf(item_buf, sizeof(item_buf), "%d,%c,%s,%s", 
+						 i, storage_data_.devices[i].type, 
+						 storage_data_.devices[i].device_id,
+						 ESPHOME_DEV_SECRET);
+			}
+            
+            // 使用辅助计算
+            crc = calc_binary_crc((uint8_t*)item_buf, strlen(item_buf), crc);
+        }
+    }
+	
     // 转换为 4 位 Hex 字符串
     char hex_buf[5];
     snprintf(hex_buf, sizeof(hex_buf), "%04X", crc);
@@ -91,7 +108,7 @@ int LoRaBridge::parse_device_config(const std::string &input, DeviceStorage &ds)
     int commas = std::count(data.begin(), data.end(), ',');
 
     if (commas == 2) {
-        // 格式: 1,XXXXXX,B (没有slot)
+        // 格式: 1,XXXXXX,A (没有slot)
         int parsed = sscanf(data.c_str(), "%d,%17[^,],%s", &idx, dev_id, type_buf);
 		if (parsed < 2) {
 			ESP_LOGW(TAG, "Malformed config string!");
@@ -103,6 +120,10 @@ int LoRaBridge::parse_device_config(const std::string &input, DeviceStorage &ds)
 		if (parsed < 2) {
 			ESP_LOGW(TAG, "Malformed config string!");
 			return 0; // 丢弃异常数据
+		}
+        ESP_LOGI(TAG, "parse Type=%c, Slot=%d", type_buf[0], slot);
+		if (slot != 4 && slot != 8 && slot != 16) {
+			slot = 16; //default 16
 		}
     }
 
@@ -117,6 +138,7 @@ int LoRaBridge::parse_device_config(const std::string &input, DeviceStorage &ds)
     }
 	return idx;
 }
+
 // 辅助函数：解析通用配置字符串
 void LoRaBridge::parse_config_string(std::string config_str) {
 
@@ -133,7 +155,7 @@ void LoRaBridge::parse_config_string(std::string config_str) {
         DeviceStorage &dsDest = storage_data_.devices[idx-1];
 		memcpy(&dsDest, &ds, sizeof(DeviceStorage));
 
-        // 对接 AT 指令 2: AT+DEVITEM
+        // 对接 AT 指令-2: AT+DEVITEM
         char at_buf[128];
         snprintf(at_buf, sizeof(at_buf), "AT+DEVITEM=%d,%c,%s,%s,%d", idx-1, ds.type, ds.device_id, ESPHOME_DEV_SECRET, ds.slot_interval);
         send_at_command(at_buf);
@@ -143,7 +165,7 @@ void LoRaBridge::parse_config_string(std::string config_str) {
         int chn = std::stoi(config_str.substr(4));
         storage_data_.channel = (char)chn;
         
-        // 对接 AT 指令 8
+        // 对接 AT 指令-8
         char at_buf[32];
         snprintf(at_buf, sizeof(at_buf), "AT+CHANNEL=%d", chn);
         send_at_command(at_buf);
@@ -153,15 +175,12 @@ void LoRaBridge::parse_config_string(std::string config_str) {
         std::string gtw = config_str.substr(4);
         strncpy(storage_data_.gtw_name, gtw.c_str(), MAX_DEVID_NAME);
         
-        // 对接 AT 指令 9
+        // 对接 AT 指令-9
         std::string cmd = "AT+GTWID=" + gtw;
         send_at_command(cmd);
     }
 
-    // 保存全量配置
-    //this->pref_.save(&this->storage_data_);
-    
-	//防抖动，缓一下统一写
+	//防抖动，缓一下统一写（后边再调 pref_.save ）
     config_dirty = true;
     last_dirty_time = millis(); // 刷新时间
 }
@@ -240,20 +259,36 @@ void LoRaBridge::loop() {
 		ESP_LOGI(TAG, "Sent (lora) AT: %s", cmd.c_str());
     }
 	
-	// 4. 防抖：配置改变后 1秒内没有新的改变，才执行物理写入
+    // 4. Slot 同步定时器逻辑
+    for (auto const& [idx, dev] : devices_) {
+		if (storage_data_.devices[idx].active == false || dev->slot_device == 0) {
+			continue;
+		}
+		if (storage_data_.devices[idx].type != 'B') {
+			continue;
+		}
+        if ((dev->slot_device != storage_data_.devices[idx].slot_interval)
+			&& (nowtime - dev->last_sync_slot_time > 64000)) {
+            ESP_LOGI(TAG, "Sending KLV sync packet to device %d", idx);
+            this->send_klv_slot_packet(idx);
+            dev->last_sync_slot_time = nowtime;
+        }
+	}
+	
+	// 5. 防抖：配置改变后 1秒内没有新的改变，才执行物理写入
     if (config_dirty && (nowtime - last_dirty_time > 1000)) {
         this->pref_.save(&(this->storage_data_));
         config_dirty = false;
     }
 	
-	// 5. 定期检查网络变化。如果有变化，就发送给lora模块
+	// 6. 定期检查网络变化。如果有变化，就发送给lora模块
     static uint32_t last_check_change = 0;
     if (nowtime - last_check_change > 5000) { // 每5秒检查一次网络
         check_link_to_notify_lora();
         last_check_change = nowtime;
     }
 	
-	// 6. 定期检查并清理上报消息的缓存队列
+	// 7. 定期检查并清理上报消息的缓存队列
     static uint32_t last_check_cache = 0;
     if (nowtime - last_check_cache > 5000) { // 每5秒检查一次网络
         if (this->is_network_connected()) {
@@ -262,7 +297,7 @@ void LoRaBridge::loop() {
         last_check_cache = nowtime;
     }
 	
-    // 7. 检查所有设备的重发状态
+    // 8. 检查所有设备的重发状态
     for (auto const& [index, dev] : devices_) {
         if (!dev->cmd_pending) continue;
 
@@ -284,7 +319,7 @@ void LoRaBridge::loop() {
                 if (dev->delay_flag) dev->delay_flag->publish_state(false);
                 
                 // 【关键】反向通知 HA 恢复原始状态
-                // 假设失败了，我们将开关拨回到 target 的相反状态，或者维持旧状态
+                // 假设失败了，将开关拨回到 target 的相反状态
                 // 这里的处理逻辑是：既然失败了，设备状态大概率没变，我们同步为反向
                 if (dev->valve_switch) {
                     dev->valve_switch->publish_state(!dev->target_valve_state);
@@ -333,11 +368,11 @@ void LoRaBridge::process_klv_node(LoRaDevice* dev, int pktType, int combKey, con
 				
 				ESP_LOGI(TAG, " -get Volt: %d", volt);
                 if (dev->battery_sensor) {
-                    // 假设电压值需要转换，例如 0-255 对应 0-12V
-                    //float battery_voltage = volt / 255.0f * 12.0f;
-					float battery_voltage = volt / 10; //设备端上传的值，是放大了10倍的。直接除去10来显示就可以了。
+                    // 电压值需要转换
+					float battery_voltage = volt / 10; //设备端上传的值，是放大了10倍的。除去10得到当前多少V
+					float show_batt_value = battery_voltage * 100 / 12; //以12V为基准的百分比
                     //dev->battery_sensor->publish_state(battery_voltage);
-					this->publish_or_cache(dev->index, ATTR_BATTERY, battery_voltage);
+					this->publish_or_cache(dev->index, ATTR_BATTERY, show_batt_value);
                 }
             }
             break;
@@ -381,7 +416,6 @@ void LoRaBridge::process_klv_node(LoRaDevice* dev, int pktType, int combKey, con
 void LoRaBridge::process_klv_data(LoRaDevice* dev, const std::vector<uint8_t>& dataWithHead) {
     int idx = 0;
 	int pktType = (dataWithHead[0] & 0xF);
-	//const std::vector<uint8_t>& data = dataWithHead + 2;
 	std::vector<uint8_t> data(dataWithHead.begin() + 2, dataWithHead.end());
 	
     while (true) {
@@ -419,7 +453,7 @@ int LoRaBridge::hex_string_to_bytes(const std::string& hex, uint8_t *buffer, siz
 
 // 辅助函数：从 AT+DUP 指令中提取设备索引和十六进制数据，并转换为字节数组
 // 返回值：true 表示解析成功，false 表示格式错误
-bool LoRaBridge::parse_uppkt_hex_data(const std::string &line, int &out_idx, std::vector<uint8_t> &out_binary_data) {
+bool LoRaBridge::parse_uppkt_hex_data(const std::string &line, int &out_idx, std::vector<uint8_t> &out_binary_data, int &out_rssi) {
     // 检查前缀
     if (line.find("AT+DUP=") != 0) return false;
     
@@ -441,7 +475,8 @@ bool LoRaBridge::parse_uppkt_hex_data(const std::string &line, int &out_idx, std
     int idx = std::stoi(parts[0]);
     int data_len = std::stoi(parts[1]);
     std::string hex_data = parts[2];
-    // parts[3] 是 CRC，可忽略或后续校验
+	out_rssi = std::stoi(parts[3]);
+    // parts[4] 是 CRC，可忽略或后续校验
     
 	uint8_t buffer[64];
     int binary_len = hex_string_to_bytes(hex_data, buffer, 64); //lora包长不超过64
@@ -481,6 +516,35 @@ bool LoRaBridge::parse_sync_data(const std::string &line, int &out_chn, int &out
     out_devCrc = parts[4];
 	out_gtwId = parts[5];
     // parts[6] 是 CRC，可忽略或后续校验
+    //ESP_LOGI(TAG, "test. chn=%d,devNum=%d,outCrc=%s", out_chn, out_devNum, out_devCrc.c_str());
+    
+    return true;
+}
+
+//解析AT+SLOT的参数
+//如：AT+SLOT=idx,value,atCrc
+bool LoRaBridge::parse_slot_data(const std::string &line, int &out_idx, int &out_value) {
+    // 检查前缀
+    if (line.find("AT+SLOT=") != 0) return false;
+    
+    // 去掉 "AT+DUP=" 部分
+    std::string temp = line.substr(8);
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while ((pos = temp.find(',')) != std::string::npos) {
+        parts.push_back(temp.substr(0, pos));
+        temp.erase(0, pos + 1);
+    }
+    if (!temp.empty()) parts.push_back(temp);
+    
+    if (parts.size() < 2) {
+        ESP_LOGW(TAG, "Invalid AT+SLOT format: too few parts");
+        return false;
+    }
+    
+    out_idx = std::stoi(parts[0]);
+    out_value = std::stoi(parts[1]);
+    // parts[2] 是 CRC，可忽略或后续校验
     
     return true;
 }
@@ -492,6 +556,7 @@ void LoRaBridge::parse_line(const std::string &line) {
         // 收到响应，清除标志位，允许发送下一条
         at_cmd_waiting_ack_ = false;
         ESP_LOGD(TAG, "ACK received: %s", line.c_str());
+		return;
     }
 
 	// 1. 响应时间同步 (GD405 启动必备)
@@ -543,6 +608,8 @@ void LoRaBridge::parse_line(const std::string &line) {
 			char at_buf[64];
 			snprintf(at_buf, sizeof(at_buf), "AT+GTWID=%s", storage_data_.gtw_name);
 			send_at_command(at_buf);
+		} else {
+			ESP_LOGI(TAG, "info matched, no need to update");
 		}
 		ESP_LOGI(TAG, "process START-cmd over");
 		return;
@@ -551,9 +618,9 @@ void LoRaBridge::parse_line(const std::string &line) {
 	// 2. 解析上行数据 (命令B: 子设备主动开灯)
 	// 假设格式为: AT+DUP=idx,len,dataHexStr,atCrc 
 	if (line.find("AT+DUP=") == 0) {
-		int idx = 0;
+		int idx = 0, rssi = 0;
 		std::vector<uint8_t> binary_data;
-		if (!parse_uppkt_hex_data(line, idx, binary_data)) {
+		if (!parse_uppkt_hex_data(line, idx, binary_data, rssi)) {
 			send_at_command("AT+DUP=ERROR");
 			return;
 		}
@@ -570,12 +637,56 @@ void LoRaBridge::parse_line(const std::string &line) {
 		
 		// 清除延迟标志（设备已回应）
 		//if (dev->delay_flag) dev->delay_flag->publish_state(false);
-		if (dev->rssi_sensor) dev->rssi_sensor->publish_state(12); //模拟一个信号强度
+		//上传信号强度
+		if (dev->rssi_sensor) dev->rssi_sensor->publish_state(rssi); 
 		
 		send_at_command("AT+DUP=OK");
 		return;
 	}
+	// 3. 解析上行slot数据 
+	// 假设格式为: AT+SLOT=idx,value,atCrc
+	if (line.find("AT+SLOT=") == 0) {
+		int idx = 0, slot = 0;
+		if (!parse_slot_data(line, idx, slot)) {
+			send_at_command("AT+SLOT=ERROR");
+			return;
+		}
+		
+		LoRaDevice* dev = get_or_create_device(idx);
+		if (!dev) {
+			ESP_LOGE(TAG, "Failed to get device for idx %d", idx);
+			send_at_command("AT+SLOT=ERROR");
+			return;
+		}
+		
+		dev->slot_device = slot; //记录子设备上来的slot信息
+		
+		ESP_LOGI(TAG, "process SLOT-cmd over");
+		return;
+	}
 	// ... 其他同步逻辑
+}
+
+void LoRaBridge::send_klv_slot_packet(int index) {
+    // 假设你的 KLV 包协议结构
+    // 构造 KLV 字节流: [Key, Length, Value...]
+	char cvtSlot = 0, slot = storage_data_.devices[index].slot_interval;
+	if (slot == 4) cvtSlot = 1;
+	else if (slot == 8) cvtSlot = 2;
+	else if (slot == 16) cvtSlot = 3;
+	else{
+		return;
+	}
+	
+	//获得下行idx
+	int dnId = devices_[index]->valve_switch->dnPktIdx++; //这里直接++
+	
+	char cmd[64];
+	// 指令格式为 AT+DDN=Idx,Len,Data
+	// 这里根据协议拼装，例如 "0001204101" 为设置4秒slot。 只有3档：4秒，8秒，16秒
+	snprintf(cmd, sizeof(cmd), "AT+DDN=%d,10,00%02d2041%02d", index, dnId, (int)cvtSlot);
+	send_at_command(cmd);
+	ESP_LOGI(TAG, "Index %d: set slot -> %d", index + 1, slot);
 }
 
 void LoRaBridge::send_at_command(const std::string &cmd) {
@@ -620,7 +731,7 @@ void LoRaSwitch::write_state(bool state) {
     dev->retry_count = 0;
     dev->last_send_time = millis();
     
-    // 根据 slot 设置超时，如果没有 slot 则默认 2s（没有设置slot，认为是C设备）
+    // 根据 slot 设置超时，如果没有 slot 则默认 2s（没有设置slot，认为是A/C设备）
     int slot = bridge_->storage_data_.devices[this->index_].slot_interval;
     dev->timeout_ms = (slot > 0) ? (slot * 1000 + 2000) : 2000; 
 
@@ -666,7 +777,7 @@ bool LoRaBridge::is_network_connected() {
     return remote_is_connected(); 
 }
 
-// 核心逻辑：有网直接发，没网存队列
+// 核心逻辑：有网时直接发送，断网时存到队列
 void LoRaBridge::publish_or_cache(int index, AttributeId attr, float value, std::string s_value) {
     if (this->is_network_connected() && cache_queue_.empty()) {
         // 有网且没有积压缓存，直接上报
